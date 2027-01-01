@@ -1,139 +1,28 @@
 /**
- * 星之地平线 · 账号与云存档后端
- * 零依赖（只用 Node 18+ 内置模块），单文件即可跑。
+ * 星之地平线 · 账号与云存档后端（入口）
  *
- * 登录流程（后端换码 + 一次性交换码，不依赖第三方 Cookie）：
- *   浏览器 → /auth/google/start → 302 Google
- *   Google → /auth/google/callback（服务端用 client_secret 换 token、取用户信息）
- *   后端签发一次性 login code → 302 回站点 ?login=<code>
- *   前端 POST /api/auth/exchange {code} → {token, user}，token 存本地，之后走 Bearer
+ * 登录方式：
+ *   1. 邮箱验证码：POST /api/auth/email/start 发码 → POST /api/auth/email/verify 换 token
+ *   2. 邮箱 + 密码：POST /api/auth/password/login
+ *   3. Google / Facebook：/auth/{provider}/start → 回调签发一次性码 → /api/auth/exchange
+ *   4. 访客：POST /api/auth/guest
  *
- * 为什么不用 Cookie 存会话：站点在 doubao.link，接口在另一域名，
- * 第三方 Cookie 会被 Safari / Chrome 拦掉，所以用一次性交换码换 Bearer token。
+ * 登录后拿 Bearer token，可调 /api/me、/api/account/profile（改昵称）、
+ * /api/account/password（设/改密码）、/api/save（云存档）。
+ *
+ * 公共层（配置/存储/鉴权/HTTP 工具）在 lib/core.mjs，邮件与密码在 lib/email-auth.mjs。
  */
 import http from "node:http";
 import crypto from "node:crypto";
-import fs from "node:fs";
-import fsp from "node:fs/promises";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+import {
+  CFG, VERSION, S, now, rid, sign, verify, safeEqual,
+  assertConfig, loadDb, persist,
+  cors, json, html, readBody, parseCookies, setCookie, rateLimit, clientIp,
+  upsertUser, publicUser, authUser,
+} from "./lib/core.mjs";
+import { createEmailAuth } from "./lib/email-auth.mjs";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-
-/* 极简 .env 加载（零依赖）：已存在的环境变量优先，不被文件覆盖 */
-(function loadDotEnv() {
-  try {
-    const raw = fs.readFileSync(path.join(__dirname, ".env"), "utf8");
-    for (const line of raw.split(/\r?\n/)) {
-      const s = line.trim();
-      if (!s || s.startsWith("#")) continue;
-      const i = s.indexOf("=");
-      if (i < 0) continue;
-      const k = s.slice(0, i).trim();
-      let v = s.slice(i + 1).trim();
-      if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
-      if (!(k in process.env)) process.env[k] = v;
-    }
-  } catch { /* 没有 .env 就用系统环境变量 */ }
-})();
-
-const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, "data");
-const DB_FILE = path.join(DATA_DIR, "db.json");
-
-/* ---------------- 配置 ---------------- */
-const env = (k, d = "") => (process.env[k] ?? d).trim();
-const CFG = {
-  port: Number(env("PORT", "8787")),
-  publicBaseUrl: env("PUBLIC_BASE_URL").replace(/\/+$/, ""),
-  siteUrl: env("SITE_URL").replace(/\/+$/, ""),
-  sessionSecret: env("SESSION_SECRET"),
-  cookieSecure: env("COOKIE_SECURE", "1") !== "0",
-  allowOrigins: env("ALLOW_ORIGINS").split(",").map(s => s.trim().replace(/\/+$/, "")).filter(Boolean),
-  google: {
-    clientId: env("GOOGLE_CLIENT_ID"),
-    clientSecret: env("GOOGLE_CLIENT_SECRET"),
-  },
-  facebook: {
-    appId: env("FACEBOOK_APP_ID"),
-    appSecret: env("FACEBOOK_APP_SECRET"),
-  },
-  tokenTtlSec: Number(env("TOKEN_TTL_SEC", String(60 * 60 * 24 * 30))),
-  maxSaveBytes: Number(env("MAX_SAVE_BYTES", String(512 * 1024))),
-  devLogin: env("DEV_LOGIN", "0") === "1",
-  allowGuest: env("ALLOW_GUEST", "1") !== "0",
-};
-
-const VERSION = "1.0.0";
-const PROVIDERS = ["google", "facebook"];
-
-function assertConfig() {
-  const miss = [];
-  if (!CFG.publicBaseUrl) miss.push("PUBLIC_BASE_URL");
-  if (!CFG.siteUrl) miss.push("SITE_URL");
-  if (!CFG.sessionSecret || CFG.sessionSecret.length < 16) miss.push("SESSION_SECRET(≥16 字符)");
-  if (miss.length) {
-    console.error("[fatal] 缺少环境变量：" + miss.join(", ") + "\n复制 .env.example 为 .env 并填写。");
-    process.exit(1);
-  }
-  const hasGoogle = CFG.google.clientId && CFG.google.clientSecret;
-  const hasFb = CFG.facebook.appId && CFG.facebook.appSecret;
-  if (!hasGoogle && !hasFb && !CFG.devLogin) {
-    console.warn("[warn] Google / Facebook 凭据均未配置，登录入口会返回 503。可设 DEV_LOGIN=1 做本地联调。");
-  }
-  if (!CFG.cookieSecure) console.warn("[warn] COOKIE_SECURE=0：仅本地 http 调试可用，正式环境务必为 1。");
-}
-
-/* ---------------- 极简 JSON 存储（原子写 + 串行队列） ---------------- */
-let db = { users: {}, saves: {}, seq: 0 };
-let writeChain = Promise.resolve();
-
-async function loadDb() {
-  await fsp.mkdir(DATA_DIR, { recursive: true });
-  try {
-    db = JSON.parse(await fsp.readFile(DB_FILE, "utf8"));
-    db.users ||= {};
-    db.saves ||= {};
-  } catch {
-    db = { users: {}, saves: {}, seq: 0 };
-    await persist();
-  }
-}
-
-function persist() {
-  writeChain = writeChain.then(async () => {
-    const tmp = `${DB_FILE}.${process.pid}.tmp`;
-    await fsp.writeFile(tmp, JSON.stringify(db, null, 2), "utf8");
-    await fsp.rename(tmp, DB_FILE);
-  }).catch(err => console.error("[db] 写入失败", err));
-  return writeChain;
-}
-
-/* ---------------- 工具 ---------------- */
-const now = () => Date.now();
-const b64u = (buf) => Buffer.from(buf).toString("base64url");
-const safeEqual = (a = "", b = "") => {
-  const ba = Buffer.from(String(a)), bb = Buffer.from(String(b));
-  return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
-};
-const rid = (n = 18) => crypto.randomBytes(n).toString("base64url");
-
-function sign(payload) {
-  const body = b64u(JSON.stringify(payload));
-  const sig = b64u(crypto.createHmac("sha256", CFG.sessionSecret).update(body).digest());
-  return `${body}.${sig}`;
-}
-
-function verify(token) {
-  if (typeof token !== "string" || !token.includes(".")) return null;
-  const [body, sig] = token.split(".");
-  const expect = b64u(crypto.createHmac("sha256", CFG.sessionSecret).update(body).digest());
-  if (!safeEqual(sig, expect)) return null;
-  try {
-    const payload = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
-    if (!payload.exp || payload.exp < Math.floor(now() / 1000)) return null;
-    return payload;
-  } catch { return null; }
-}
+const E = createEmailAuth({ sessionSecret: CFG.sessionSecret, mail: CFG.mail, now });
 
 /* 一次性登录交换码（内存，60 秒） */
 const loginCodes = new Map();
@@ -153,144 +42,13 @@ setInterval(() => {
   for (const [k, v] of loginCodes) if (v.exp < t) loginCodes.delete(k);
 }, 30_000).unref();
 
-/* ---------------- HTTP 工具 ---------------- */
-function cors(req, res, origin) {
-  const allow = origin && (CFG.allowOrigins.includes(origin) || origin === new URL(CFG.siteUrl).origin);
-  if (allow) {
-    res.setHeader("Access-Control-Allow-Origin", origin);
-    res.setHeader("Vary", "Origin");
-    res.setHeader("Access-Control-Allow-Credentials", "true");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
-    res.setHeader("Access-Control-Max-Age", "600");
-  }
-  return allow;
+function issueToken(user, provider) {
+  const iat = Math.floor(now() / 1000);
+  return sign({ uid: user.id, p: provider || user.provider, iat, exp: iat + CFG.tokenTtlSec });
 }
 
-function json(res, status, obj, extraHeaders = {}) {
-  const body = JSON.stringify(obj);
-  res.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff",
-    ...extraHeaders,
-  });
-  res.end(body);
-}
-
-function html(res, status, text) {
-  res.writeHead(status, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-  res.end(`<!doctype html><meta charset="utf-8"><title>提示</title><body style="font-family:system-ui;background:#0b1120;color:#e9edf7;padding:10vh 8vw;line-height:1.8">${text}</body>`);
-}
-
-function readBody(req, limit) {
-  return new Promise((resolve, reject) => {
-    let size = 0;
-    let done = false;
-    const chunks = [];
-    req.on("data", c => {
-      if (done) return;
-      size += c.length;
-      if (size > limit) {
-        done = true;
-        reject(Object.assign(new Error("payload_too_large"), { code: 413 }));
-        return; // 丢弃后续数据，不销毁连接，让上层正常回 413
-      }
-      chunks.push(c);
-    });
-    req.on("end", () => { if (!done) { done = true; resolve(Buffer.concat(chunks).toString("utf8")); } });
-    req.on("error", e => { if (!done) { done = true; reject(e); } });
-  });
-}
-
-function parseCookies(req) {
-  const out = {};
-  const raw = req.headers.cookie;
-  if (!raw) return out;
-  for (const part of raw.split(";")) {
-    const i = part.indexOf("=");
-    if (i < 0) continue;
-    out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
-  }
-  return out;
-}
-
-function setCookie(res, name, value, { maxAge = 600, sameSite = "Lax", httpOnly = true, secure = CFG.cookieSecure } = {}) {
-  const parts = [`${name}=${encodeURIComponent(value)}`, "Path=/", `Max-Age=${maxAge}`, `SameSite=${sameSite}`];
-  if (httpOnly) parts.push("HttpOnly");
-  if (secure) parts.push("Secure");
-  pushHeader(res, "Set-Cookie", parts.join("; "));
-}
-
-function pushHeader(res, name, value) {
-  const prev = res.getHeader(name);
-  if (!prev) res.setHeader(name, [value]);
-  else res.setHeader(name, [...(Array.isArray(prev) ? prev : [prev]), value]);
-}
-
-/* 简易限流 */
-const buckets = new Map();
-function rateLimit(key, limit, windowMs) {
-  const t = now();
-  const b = buckets.get(key) || { n: 0, reset: t + windowMs };
-  if (t > b.reset) { b.n = 0; b.reset = t + windowMs; }
-  b.n++;
-  buckets.set(key, b);
-  return b.n <= limit;
-}
-setInterval(() => {
-  const t = now();
-  for (const [k, b] of buckets) if (t > b.reset) buckets.delete(k);
-}, 60_000).unref();
-
-const clientIp = (req) =>
-  (req.headers["x-forwarded-for"] || "").split(",")[0].trim() || req.socket.remoteAddress || "unknown";
-
-/* ---------------- 用户 ---------------- */
-function upsertUser(provider, profile) {
-  const key = `${provider}:${profile.id}`;
-  let user = Object.values(db.users).find(u => u.key === key);
-  if (!user) {
-    user = {
-      id: "u_" + rid(9),
-      key,
-      provider,
-      providerId: profile.id,
-      name: profile.name || "",
-      email: profile.email || "",
-      picture: profile.picture || "",
-      createdAt: now(),
-      lastLoginAt: now(),
-    };
-    db.users[user.id] = user;
-  } else {
-    user.name = profile.name || user.name;
-    user.email = profile.email || user.email;
-    user.picture = profile.picture || user.picture;
-    user.lastLoginAt = now();
-  }
-  persist();
-  return user;
-}
-
-function publicUser(u) {
-  return { id: u.id, name: u.name, email: u.email, picture: u.picture, provider: u.provider, createdAt: u.createdAt };
-}
-
-function authUser(req) {
-  const h = req.headers.authorization || "";
-  const token = h.startsWith("Bearer ") ? h.slice(7) : "";
-  const payload = verify(token);
-  if (!payload) return null;
-  const user = db.users[payload.uid];
-  if (!user) return null;
-  return { user, payload };
-}
-
-/* ---------------- OAuth 端点 ---------------- */
-function redirectUri(provider) {
-  return `${CFG.publicBaseUrl}/auth/${provider}/callback`;
-}
+/* ---------------- OAuth ---------------- */
+const redirectUri = (provider) => `${CFG.publicBaseUrl}/auth/${provider}/callback`;
 
 async function fetchJson(url, init) {
   const r = await fetch(url, init);
@@ -347,32 +105,26 @@ async function facebookProfile(code) {
 const AUTH = {
   google: {
     configured: () => !!(CFG.google.clientId && CFG.google.clientSecret),
-    url: (state) => {
-      const q = new URLSearchParams({
-        client_id: CFG.google.clientId,
-        redirect_uri: redirectUri("google"),
-        response_type: "code",
-        scope: "openid email profile",
-        state,
-        access_type: "online",
-        prompt: "select_account",
-      });
-      return `https://accounts.google.com/o/oauth2/v2/auth?${q}`;
-    },
+    url: (state) => `https://accounts.google.com/o/oauth2/v2/auth?${new URLSearchParams({
+      client_id: CFG.google.clientId,
+      redirect_uri: redirectUri("google"),
+      response_type: "code",
+      scope: "openid email profile",
+      state,
+      access_type: "online",
+      prompt: "select_account",
+    })}`,
     profile: googleProfile,
   },
   facebook: {
     configured: () => !!(CFG.facebook.appId && CFG.facebook.appSecret),
-    url: (state) => {
-      const q = new URLSearchParams({
-        client_id: CFG.facebook.appId,
-        redirect_uri: redirectUri("facebook"),
-        response_type: "code",
-        scope: "public_profile,email",
-        state,
-      });
-      return `https://www.facebook.com/v19.0/dialog/oauth?${q}`;
-    },
+    url: (state) => `https://www.facebook.com/v19.0/dialog/oauth?${new URLSearchParams({
+      client_id: CFG.facebook.appId,
+      redirect_uri: redirectUri("facebook"),
+      response_type: "code",
+      scope: "public_profile,email",
+      state,
+    })}`,
     profile: facebookProfile,
   },
 };
@@ -380,8 +132,8 @@ const AUTH = {
 /* ---------------- 路由 ---------------- */
 async function handle(req, res, url) {
   const { pathname } = url;
+  const db = S.db;
 
-  /* 健康检查 */
   if (pathname === "/api/health") {
     return json(res, 200, {
       ok: true,
@@ -389,6 +141,7 @@ async function handle(req, res, url) {
       ts: now(),
       providers: { google: AUTH.google.configured(), facebook: AUTH.facebook.configured() },
       devLogin: CFG.devLogin,
+      mailDriver: CFG.mail.driver,
     });
   }
 
@@ -405,7 +158,6 @@ async function handle(req, res, url) {
     const state = rid(24);
     const ret = url.searchParams.get("return") || CFG.siteUrl;
     const safeRet = /^https?:\/\//.test(ret) ? ret : CFG.siteUrl;
-    // state 里绑定返回地址（签名防篡改），同时用独立 Cookie 做 CSRF 校验
     const stateToken = sign({ s: state, ret: safeRet, p: provider, exp: Math.floor(now() / 1000) + 600 });
     setCookie(res, "sh_oauth_state", stateToken, { maxAge: 600, sameSite: "Lax" });
     res.writeHead(302, { Location: AUTH[provider].url(state) });
@@ -418,8 +170,7 @@ async function handle(req, res, url) {
     const provider = m[1];
     const code = url.searchParams.get("code");
     const err = url.searchParams.get("error");
-    const cookies = parseCookies(req);
-    const stateTok = cookies.sh_oauth_state;
+    const stateTok = parseCookies(req).sh_oauth_state;
     setCookie(res, "sh_oauth_state", "", { maxAge: 0 });
 
     if (err) return html(res, 400, `授权被取消或被拒绝：${err}。<a href="${CFG.siteUrl}" style="color:#e8c37a">返回站点</a>`);
@@ -451,8 +202,7 @@ async function handle(req, res, url) {
     if (!CFG.devLogin) return json(res, 404, { error: "not_found" });
     const name = url.searchParams.get("name") || "本地测试员";
     const user = upsertUser("dev", { id: url.searchParams.get("id") || "dev-1", name });
-    const loginCode = issueLoginCode(user.id, "dev");
-    return json(res, 200, { loginCode, user: publicUser(user) });
+    return json(res, 200, { loginCode: issueLoginCode(user.id, "dev"), user: publicUser(user) });
   }
 
   /* 一次性码换 token */
@@ -464,20 +214,115 @@ async function handle(req, res, url) {
     if (!rec) return json(res, 400, { error: "invalid_code" });
     const user = db.users[rec.userId];
     if (!user) return json(res, 400, { error: "invalid_code" });
-    const token = sign({ uid: user.id, p: rec.provider, iat: Math.floor(now() / 1000), exp: Math.floor(now() / 1000) + CFG.tokenTtlSec });
-    return json(res, 200, { token, user: publicUser(user), expiresIn: CFG.tokenTtlSec });
+    return json(res, 200, { token: issueToken(user, rec.provider), user: publicUser(user), expiresIn: CFG.tokenTtlSec });
   }
 
-  /* 访客（服务端建一个匿名账号，方便后续接云存档） */
+  /* 访客 */
   if (pathname === "/api/auth/guest" && req.method === "POST") {
     if (!CFG.allowGuest) return json(res, 403, { error: "guest_disabled" });
     if (!rateLimit(`g:${clientIp(req)}`, 10, 60_000)) return json(res, 429, { error: "rate_limited" });
     let body = {};
     try { body = JSON.parse(await readBody(req, 2048) || "{}"); } catch { /* 忽略 */ }
-    const gid = "g_" + rid(8);
-    const user = upsertUser("guest", { id: gid, name: (body.name || "").slice(0, 20) || "路过的冒险者" });
-    const token = sign({ uid: user.id, p: "guest", iat: Math.floor(now() / 1000), exp: Math.floor(now() / 1000) + CFG.tokenTtlSec });
-    return json(res, 200, { token, user: publicUser(user) });
+    const user = upsertUser("guest", { id: "g_" + rid(8), name: (body.name || "").slice(0, 20) || "路过的冒险者" });
+    return json(res, 200, { token: issueToken(user, "guest"), user: publicUser(user) });
+  }
+
+  /* 邮箱验证码：发送 */
+  if (pathname === "/api/auth/email/start" && req.method === "POST") {
+    if (!rateLimit("email:" + clientIp(req), 10, 10 * 60_000)) return json(res, 429, { error: "rate_limited" });
+    let body = {};
+    try { body = JSON.parse(await readBody(req, 2048) || "{}"); } catch { return json(res, 400, { error: "bad_json" }); }
+    const email = E.normEmail(body.email);
+    if (!E.validEmail(email)) return json(res, 400, { error: "invalid_email" });
+
+    const left = E.cooldownLeft(email);
+    if (left > 0) return json(res, 429, { error: "cooldown", retryAfter: left });
+
+    const code = E.issueCode(email);
+    const mail = await E.sendMail(
+      email,
+      "星之地平线 · 登录验证码",
+      '<div style="font-family:system-ui;line-height:1.8;color:#222"><p>你的登录验证码：</p>' +
+      '<p style="font-size:30px;letter-spacing:8px;font-weight:700;margin:18px 0">' + code + '</p>' +
+      '<p style="color:#666">10 分钟内有效，只能用一次。不是你本人操作请忽略本邮件。</p></div>'
+    );
+    if (!mail.ok) return json(res, 502, { error: "send_failed", detail: mail.error });
+    const out = { ok: true, cooldown: E.COOLDOWN / 1000, driver: CFG.mail.driver };
+    if (mail.logged && CFG.mail.devCode) out.devCode = code;
+    return json(res, 200, out);
+  }
+
+  /* 邮箱验证码：校验并登录 */
+  if (pathname === "/api/auth/email/verify" && req.method === "POST") {
+    if (!rateLimit("ev:" + clientIp(req), 30, 10 * 60_000)) return json(res, 429, { error: "rate_limited" });
+    let body = {};
+    try { body = JSON.parse(await readBody(req, 2048) || "{}"); } catch { return json(res, 400, { error: "bad_json" }); }
+    const email = E.normEmail(body.email);
+    if (!E.validEmail(email)) return json(res, 400, { error: "invalid_email" });
+
+    const st = E.checkCode(email, String(body.code || "").trim());
+    if (st !== "ok") return json(res, 400, { error: "bad_code", reason: st });
+
+    const user = upsertUser("email", {
+      id: email,
+      email,
+      name: String(body.name || "").trim().slice(0, 20) || email.split("@")[0].slice(0, 20),
+    });
+    return json(res, 200, {
+      token: issueToken(user, "email"),
+      user: publicUser(user),
+      hasPassword: !!user.pass,
+      expiresIn: CFG.tokenTtlSec,
+    });
+  }
+
+  /* 邮箱 + 密码登录 */
+  if (pathname === "/api/auth/password/login" && req.method === "POST") {
+    if (!rateLimit("pw:" + clientIp(req), 20, 10 * 60_000)) return json(res, 429, { error: "rate_limited" });
+    let body = {};
+    try { body = JSON.parse(await readBody(req, 2048) || "{}"); } catch { return json(res, 400, { error: "bad_json" }); }
+    const email = E.normEmail(body.email);
+    const user = Object.values(db.users).find(u => u.key === "email:" + email);
+    if (!user || !user.pass || !E.verifyPassword(String(body.password || ""), user.pass)) {
+      return json(res, 401, { error: "bad_credentials" });
+    }
+    user.lastLoginAt = now();
+    persist();
+    return json(res, 200, {
+      token: issueToken(user, "email"),
+      user: publicUser(user),
+      hasPassword: true,
+      expiresIn: CFG.tokenTtlSec,
+    });
+  }
+
+  /* 改昵称（需登录） */
+  if (pathname === "/api/account/profile" && req.method === "POST") {
+    const a = authUser(req);
+    if (!a) return json(res, 401, { error: "unauthorized" });
+    let body = {};
+    try { body = JSON.parse(await readBody(req, 2048) || "{}"); } catch { return json(res, 400, { error: "bad_json" }); }
+    const name = String(body.name || "").trim().slice(0, 20);
+    if (name.length < 1) return json(res, 400, { error: "invalid_name" });
+    a.user.name = name;
+    persist();
+    return json(res, 200, { ok: true, user: publicUser(a.user) });
+  }
+
+  /* 设置 / 修改密码（需登录） */
+  if (pathname === "/api/account/password" && req.method === "POST") {
+    const a = authUser(req);
+    if (!a) return json(res, 401, { error: "unauthorized" });
+    let body = {};
+    try { body = JSON.parse(await readBody(req, 2048) || "{}"); } catch { return json(res, 400, { error: "bad_json" }); }
+    if (a.user.pass && !E.verifyPassword(String(body.current || ""), a.user.pass)) {
+      return json(res, 403, { error: "wrong_current" });
+    }
+    if (!E.pwOk(body.password)) return json(res, 400, { error: "weak_password", hint: "密码至少 8 位" });
+    a.user.pass = E.hashPassword(body.password);
+    a.user.passSetAt = now();
+    persist();
+    return json(res, 200, { ok: true });
   }
 
   /* 当前用户 */
@@ -487,7 +332,7 @@ async function handle(req, res, url) {
     return json(res, 200, { user: publicUser(a.user) });
   }
 
-  /* 退出（Bearer 无状态，客户端丢 token 即可；此处仅记录） */
+  /* 退出（Bearer 无状态，客户端丢 token 即可） */
   if (pathname === "/auth/logout" && req.method === "POST") {
     return json(res, 200, { ok: true });
   }
@@ -523,15 +368,16 @@ async function handle(req, res, url) {
     return json(res, 405, { error: "method_not_allowed" });
   }
 
-  /* 站点根：给个可读的说明页，避免裸域名空白 */
+  /* 站点根 */
   if (pathname === "/" || pathname === "/index.html") {
     return html(res, 200, `
       <h1 style="font-family:serif">星之地平线 · 账号服务</h1>
       <p>版本 ${VERSION} · 状态正常</p>
       <ul>
-        <li>GET <code>/api/health</code></li>
+        <li>POST <code>/api/auth/email/start</code> · <code>/api/auth/email/verify</code></li>
+        <li>POST <code>/api/auth/password/login</code></li>
+        <li>POST <code>/api/account/profile</code> · <code>/api/account/password</code></li>
         <li>GET <code>/auth/google/start</code> · <code>/auth/facebook/start</code></li>
-        <li>POST <code>/api/auth/exchange</code></li>
         <li>GET/PUT <code>/api/save</code>（需 Bearer）</li>
       </ul>
       <p><a href="${CFG.siteUrl}" style="color:#e8c37a">前往官网</a></p>`);
@@ -542,13 +388,8 @@ async function handle(req, res, url) {
 
 /* ---------------- 启动 ---------------- */
 const server = http.createServer(async (req, res) => {
-  const origin = req.headers.origin;
-  cors(req, res, origin);
-
-  if (req.method === "OPTIONS") {
-    res.writeHead(204);
-    return res.end();
-  }
+  cors(req, res, req.headers.origin);
+  if (req.method === "OPTIONS") { res.writeHead(204); return res.end(); }
 
   const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
   try {
@@ -566,7 +407,7 @@ server.listen(CFG.port, () => {
   console.log(`[ready] 星之地平线账号服务 v${VERSION}  http://127.0.0.1:${CFG.port}`);
   console.log(`[cfg] PUBLIC_BASE_URL=${CFG.publicBaseUrl}`);
   console.log(`[cfg] SITE_URL=${CFG.siteUrl}`);
-  console.log(`[cfg] google=${AUTH.google.configured() ? "on" : "off"} facebook=${AUTH.facebook.configured() ? "on" : "off"} devLogin=${CFG.devLogin}`);
+  console.log(`[cfg] mail=${CFG.mail.driver} google=${AUTH.google.configured() ? "on" : "off"} facebook=${AUTH.facebook.configured() ? "on" : "off"} devLogin=${CFG.devLogin}`);
 });
 
 for (const sig of ["SIGINT", "SIGTERM"]) {
