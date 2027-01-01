@@ -1,16 +1,16 @@
-#!/usr/bin/env node
 /**
- * 云存档桥：不改游戏代码，只在 index.html 加一行 script
+ * 星之地平线 · 云存档桥
  *
+ * 用法：把本文件放到游戏目录 js/cloud-save.js，然后在 index.html 里
  *   <script src="js/cloud-save.js" data-api="https://api.your-domain.com"></script>
+ * 位置放在 game.js 之后；不修改任何游戏逻辑。
  *
- * 放在 game.js 之后加载。
+ * 它做什么：
+ *   1. 监听游戏对 localStorage 的写入（存档就在里面），1.5 秒防抖后打包上传
+ *   2. 用 rev 乐观锁，冲突时拉远端、按键合并、再写回
+ *   3. 新设备登录后，若本地为空或落后，自动灌入云端存档并重载一次
  *
- * 行为：
- *   1. 拦截 localStorage 写入（游戏存档就在这里），1.5s 防抖后整包上传
- *   2. rev 乐观锁；冲突则拉远端按键合并再写回
- *   3. 新设备登录后，本地无档且云端有档时自动恢复并重载一次
- *   4. 未登录 / 离线 / 超 480KB 时直接跳过
+ * 依赖：官网站点登录后写在 localStorage 的 sh_auth_v1（里面含 token）。
  */
 (function () {
   "use strict";
@@ -77,7 +77,7 @@
     });
   }
 
-  // 按键合并：两边都有就取更长的那份（存档一般单调变大）
+  // 按键合并：远端有本地没有的补进来，两边都有就比 savedAt 谁新
   function merge(remote, local) {
     var out = {};
     var keys = {};
@@ -88,12 +88,13 @@
       var b = local ? local[k] : undefined;
       if (a == null) { out[k] = b; return; }
       if (b == null) { out[k] = a; return; }
+      // 都存就用更长的那份（存档一般单调变大，长的那份信息更多）
       out[k] = String(b).length >= String(a).length ? b : a;
     });
     return out;
   }
 
-  function push() {
+  function push(force) {
     if (!token() || !navigator.onLine) return Promise.resolve();
     if (syncing) { pending = true; return Promise.resolve(); }
     syncing = true;
@@ -182,7 +183,7 @@
     status: function () {
       return { api: API, loggedIn: !!token(), rev: rev, meta: meta() };
     },
-    sync: function () { return push(); },
+    sync: function () { return push(true); },
     restore: restore,
     snapshot: snapshot
   };
