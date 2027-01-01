@@ -1,0 +1,21 @@
+# 服务器上用的 compose：镜像来自 GitHub Actions 推的 GHCR，不在服务器上构建
+services:
+  auth:
+    image: ghcr.io/${GHCR_REPO:-zooluis/star-horizon-auth}:latest
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

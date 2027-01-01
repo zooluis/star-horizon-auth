@@ -1,0 +1,17 @@
+{
+  "name": "star-horizon-auth",
+  "version": "1.0.0",
+  "private": true,
+  "description": "星之地平线 · Google / Facebook 登录与云存档后端（零依赖）",
+  "type": "module",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "DEV_LOGIN=1 COOKIE_SECURE=0 node server.mjs",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "engines": {
+    "node": ">=18.17"
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,10 @@
+# 本地/单机：在服务器上直接构建
+services:
+  auth:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - ./data:/app/data

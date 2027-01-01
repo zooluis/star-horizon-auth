@@ -1,0 +1,12 @@
+# 把 api.your-domain.com 换成你的域名，Caddy 会自动申请证书
+api.your-domain.com {
+	encode gzip
+	request_body {
+		max_size 1MB
+	}
+	reverse_proxy 127.0.0.1:8787
+	log {
+		output file /var/log/caddy/star-horizon.log
+		format json
+	}
+}
