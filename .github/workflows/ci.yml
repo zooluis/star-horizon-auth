@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: 语法检查 + 冒烟测试
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: 语法检查
+        run: node --check server.mjs
+
+      - name: 冒烟测试（起临时实例，逐项打接口）
+        run: node scripts/smoke.mjs
+
+      - name: Dockerfile 可构建
+        run: docker build -t star-horizon-auth:ci .
